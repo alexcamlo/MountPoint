@@ -192,6 +192,9 @@ extension MountTable {
 
 struct MountOutcome { var ok: Bool; var mountPoint: String?; var error: String? }
 
+/// Long enough for a macOS password dialog to be answered.
+private let mountTimeout: TimeInterval = 60
+
 func mount(_ server: Server, _ share: Share) async -> MountOutcome {
     if let mp = MountTable.current().mountPoint(for: server, share: share) { return .init(ok: true, mountPoint: mp) }
     guard let url = mountURL(server, share) else { return .init(ok: false, error: "Invalid server address") }
@@ -210,16 +213,26 @@ func mount(_ server: Server, _ share: Share) async -> MountOutcome {
     let mountOptions = NSMutableDictionary()
     if share.readOnly { mountOptions[kNetFSMountFlagsKey] = MNT_RDONLY }
 
-    let code = await Task.detached { () -> Int32 in
-        var mountpoints: Unmanaged<CFArray>?
-        let rc = NetFSMountURLSync(url as CFURL, nil, user as CFString?, password as CFString?,
-                                   openOptions, mountOptions, &mountpoints)
-        mountpoints?.release()
-        return rc
-    }.value
+    // nil = timed out. NetFS can block forever when macOS's NetAuthSysAgent is wedged.
+    // shortcut: the blocked NetFS thread is abandoned, not cancelled; switch to NetFSMountURLAsync + cancel if threads pile up.
+    let code: Int32? = await withCheckedContinuation { cont in
+        let once = Once()
+        let finish: @Sendable (Int32?) -> Void = { if once.fire() { cont.resume(returning: $0) } }
+        DispatchQueue.global().async {
+            var mountpoints: Unmanaged<CFArray>?
+            let rc = NetFSMountURLSync(url as CFURL, nil, user as CFString?, password as CFString?,
+                                       openOptions, mountOptions, &mountpoints)
+            mountpoints?.release()
+            finish(rc)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + mountTimeout) { finish(nil) }
+    }
 
     // Re-check either way: NetFS can report EEXIST etc. for a mount that's actually there.
     if let mp = MountTable.current().mountPoint(for: server, share: share) { return .init(ok: true, mountPoint: mp) }
+    guard let code else {
+        return .init(ok: false, error: "Timed out after \(Int(mountTimeout))s: macOS network auth not responding (fix: killall NetAuthSysAgent)")
+    }
     if code == 0 { return .init(ok: false, error: "Mount completed but the volume was not found.") }
     return .init(ok: false, error: mountError(code))
 }
